@@ -1,0 +1,41 @@
+#ifndef DNS_H
+#define DNS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "params.h"
+
+struct poolhd;
+struct eval;
+
+/* Parse and remember a --dns endpoint. On failure err is set to a
+ * static description of the problem. */
+int dns_config_parse(const char *arg, const char **err);
+
+bool dns_configured(void);
+
+void dns_set_bypass(bool enabled);
+bool dns_bypass_enabled(void);
+
+/* Set up upstream sockets, the loopback SOCKS5 path and, when running
+ * in transparent mode, the Linux UDP listener. */
+int dns_init(struct poolhd *pool);
+
+void dns_cleanup(struct poolhd *pool);
+
+/* Called from the SOCKS UDP association handler before ordinary
+ * forwarding. Returns true when the datagram was handled as DNS. */
+bool dns_handle_socks_query(struct poolhd *pool, struct eval *client_ev,
+        const union sockaddr_u *client_addr, const union sockaddr_u *dst,
+        const char *data, size_t n);
+
+/* Drop pending queries that refer to an eval which is being deleted. */
+void dns_on_event_deleted(struct eval *val);
+
+/* Resolve endpoint host names for the internal SOCKS5 listener without
+ * blocking on DNS. */
+bool dns_internal_host(const char *host, size_t len, union sockaddr_u *out);
+
+#endif

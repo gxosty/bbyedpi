@@ -55,6 +55,20 @@ Usage example:
 -U, --no-udp
     Do not proxy UDP
 
+-G, --dns <endpoint>
+    Forward UDP DNS received through SOCKS UDP or transparent mode to an upstream:
+        IP[:port]                          plain UDP DNS, default port 53
+        https://host[:port][:front][:pin]  DNS-over-HTTPS, default port 443
+        tls://host[:port][:front][:pin]    DNS-over-TLS, default port 443
+    A front domain changes TLS SNI (and requires the resolver name in the DoH Host
+    header); a pin is an IPv4/IPv6 address used instead of resolving the resolver
+    host. Fronted connections disable TLS certificate verification and print a
+    warning. Encrypted upstream connections go through the proxy's internal SOCKS5
+    path, so configured desync rules apply. TCP port 53 is not intercepted.
+
+-J, --no-dns-bypass
+    Do not apply desync to DNS upstream connections created by --dns
+
 -F, --tfo
     Enables TCP Fast Open
     If the server supports it, the first packet will be sent immediately together with SYN
@@ -336,8 +350,40 @@ Obfuscate only HTTP and TLS
 Override the fake packet for HTTP
 
 ------
+### DNS forwarding
+`--dns` transparently forwards UDP DNS requests that arrive through a SOCKS5 UDP
+association or through Linux transparent mode. The proxy recognizes destination
+port 53 before ordinary UDP forwarding and returns the response with the expected
+SOCKS UDP source address (or the original destination address in transparent mode).
+TCP DNS is left untouched.
+
+Examples:
+```
+--dns 1.1.1.1
+--dns 9.9.9.9:53
+--dns https://dns.google
+--dns https://dns.google:443:front.example:1.2.3.4
+--dns tls://1.1.1.1:853
+```
+
+The optional `front` field is used as TLS SNI for DoH and DoT; when it is set, the
+DoH `Host` header keeps the resolver hostname and TLS certificate verification is
+disabled (a warning is printed at startup). The optional `pin` field connects to a
+fixed IPv4/IPv6 address instead of resolving the resolver host. To pin without
+fronting, leave the front field empty, for example
+`https://dns.google:443::1.1.1.1`.
+
+Generated DoH/DoT connections are routed through an internal SOCKS5 listener so
+normal desync rules apply after the TLS ClientHello is read. Use
+`--no-dns-bypass` to skip desync for these connections while keeping it enabled
+for ordinary traffic.
+
+------
 ### Building
-To build you will need CMake and a C compiler (`gcc`/`clang` for Linux or MinGW for Windows).
+To build you will need CMake, a C compiler (`gcc`/`clang` for Linux or MinGW for
+Windows), and the libcurl development files (headers and library). On Debian/Ubuntu
+install `libcurl4-openssl-dev`; on Arch install `curl`; on Fedora install
+`libcurl-devel`.
 
 * Linux: `cmake -S . -B build && cmake --build build`
 * Windows (cross-compile): `cmake -S . -B build -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc && cmake --build build`

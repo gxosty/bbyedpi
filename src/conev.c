@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <assert.h>
 #include "error.h"
+#include "dns.h"
 
 
 struct poolhd *init_pool(int count)
@@ -110,7 +111,10 @@ void del_event(struct poolhd *pool, struct eval *val)
         free(val->host);
         val->host = 0;
     }
-    close(val->fd);
+    dns_on_event_deleted(val);
+    if (!val->ext_owned) {
+        close(val->fd);
+    }
     val->fd = -1;
     val->mod_iter = pool->iters;
     remove_timer(pool, val);

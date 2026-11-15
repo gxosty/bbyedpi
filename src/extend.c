@@ -343,6 +343,10 @@ static void swop_groups(struct desync_params *dpc, struct desync_params *dpn)
 int on_trigger(int type, struct poolhd *pool, struct eval *val, bool client_alive)
 {
     struct eval *lav = val->pair;
+
+    if (val->no_desync || (lav && lav->no_desync)) {
+        return -1;
+    }
     
     bool before_req = !lav->recv_count && !val->recv_count;
     
@@ -597,20 +601,31 @@ static int recv_and_connect(struct poolhd *pool, struct eval *val, int t)
 int connect_hook(struct poolhd *pool, struct eval *val, 
         const union sockaddr_u *dst, evcb_t next)
 {
-    if (!val->dp) {
-        struct elem_i *e = cache_get(dst);
-        if (e) {
-            val->dp_mask = e->dp_mask;
-            val->detect = e->detect;
-            val->dp = e->dp;
+    static struct desync_params no_desync_dp = {
+        .str = "dns-no-bypass"
+    };
+    struct desync_params *dp;
+
+    if (val->no_desync) {
+        val->dp = &no_desync_dp;
+        dp = &no_desync_dp;
+    }
+    else {
+        if (!val->dp) {
+            struct elem_i *e = cache_get(dst);
+            if (e) {
+                val->dp_mask = e->dp_mask;
+                val->detect = e->detect;
+                val->dp = e->dp;
+            }
         }
+        dp = find_dp(val, 0, 0, dst);
+        if (!dp) {
+            LOG(LOG_E, "drop connection (addr=%s)\n", straddr(*dst).s);
+            return -1;
+        }
+        val->dp = dp;
     }
-    struct desync_params *dp = find_dp(val, 0, 0, dst);
-    if (!dp) {
-        LOG(LOG_E, "drop connection (addr=%s)\n", straddr(*dst).s);
-        return -1;
-    }
-    val->dp = dp;
     
     if ((dp->hosts || dp->proto) && !val->buff && params.delay_conn) {
         if (resp_error(val->fd, 0, val->flag) < 0) {
@@ -701,7 +716,8 @@ ssize_t tcp_send_hook(struct poolhd *pool,
         struct eval *remote, struct buffer *buff, ssize_t *n, bool *wait)
 {
     ssize_t sn = -1;
-    int skip = remote->flag != FLAG_CONN; 
+    int skip = remote->flag != FLAG_CONN
+        || (remote->pair && remote->pair->no_desync);
     size_t off = buff->offset;
     
     if (!skip) {

@@ -96,6 +96,8 @@ int s5_set_addr(char *buffer, size_t n,
 
 int listen_socket(const union sockaddr_u *srv);
 
+struct eval *create_internal_socks(struct poolhd *pool, uint16_t *port);
+
 int on_tunnel(struct poolhd *pool, struct eval *val, int etype);
 
 int on_udp_tunnel(struct poolhd *pool, struct eval *val, int et);

@@ -12,6 +12,7 @@
 #include "extend.h"
 #include "error.h"
 #include "packets.h"
+#include "dns.h"
 
 #ifdef _WIN32
     #include <winsock2.h>
@@ -290,8 +291,8 @@ static int s4_get_addr(const char *buff,
 }
 
 
-static int s5_get_addr(const char *buffer, 
-        size_t n, union sockaddr_u *addr, int type) 
+static int s5_get_addr(const char *buffer,
+        size_t n, union sockaddr_u *addr, int type, bool internal)
 {
     if (n < S_SIZE_MIN) {
         LOG(LOG_E, "ss: request too small\n");
@@ -313,6 +314,10 @@ static int s5_get_addr(const char *buffer,
             break;
         
         case S_ATP_ID:
+            if (internal && dns_internal_host(r->dst.id.domain,
+                    r->dst.id.len, addr)) {
+                break;
+            }
             if (!params.resolve) {
                 return -S_ER_ATP;
             }
@@ -711,8 +716,13 @@ static int on_accept(struct poolhd *pool, struct eval *val, int et)
             continue;
         }
         rval->addr = client;
+        if (val->internal) {
+            rval->internal = true;
+            rval->no_desync = !dns_bypass_enabled();
+        }
         #ifdef __linux__
-        if ((params.mode & MODE_TRANSPARENT) && transp_conn(pool, rval) < 0) {
+        if (!val->internal && (params.mode & MODE_TRANSPARENT)
+                && transp_conn(pool, rval) < 0) {
             if (!(params.mode & ~MODE_TRANSPARENT))
                 del_event(pool, rval);
             continue;
@@ -849,10 +859,15 @@ int on_udp_tunnel(struct poolhd *pool, struct eval *val, int et)
             if (*(data + 2) != 0) { // frag
                 continue;
             }
-            int offs = s5_get_addr(data, n, &addr, SOCK_DGRAM);
+            union sockaddr_u source = addr;
+            int offs = s5_get_addr(data, n, &addr, SOCK_DGRAM, val->internal);
             if (offs < 0) {
                 LOG(LOG_E, "udp parse error\n");
                 return -1;
+            }
+            if (dns_handle_socks_query(pool, val, &source, &addr,
+                    data + offs, n - offs)) {
+                continue;
             }
             if (!pair->addr.in.sin_port) {
                 if (params.baddr.sa.sa_family == AF_INET6) {
@@ -933,14 +948,14 @@ static int handle_s5(struct poolhd *pool, struct eval *val,
     int s5e = 0;
     switch (r->cmd) {
         case S_CMD_CONN:
-            s5e = s5_get_addr(buff->data, n, dst, SOCK_STREAM);
+            s5e = s5_get_addr(buff->data, n, dst, SOCK_STREAM, val->internal);
             if (s5e >= 0) {
                 return connect_hook(pool, val, dst, &on_connect);
             }
             break;
         case S_CMD_AUDP:
             if (params.udp) {
-                s5e = s5_get_addr(buff->data, n, dst, SOCK_DGRAM);
+                s5e = s5_get_addr(buff->data, n, dst, SOCK_DGRAM, val->internal);
                 if (s5e >= 0) {
                     return udp_associate(pool, val, dst);
                 }
@@ -972,7 +987,8 @@ int on_request(struct poolhd *pool, struct eval *val, int et)
     int error = 0;
     bool skip_conn = 0;
     
-    if ((params.mode & MODE_SOCKS5) && *buff->data == S_VER5) {
+    if (((params.mode & MODE_SOCKS5) || val->internal)
+            && *buff->data == S_VER5) {
         if ((error = handle_s5(pool, val, buff, n, &dst)) > 0) {
             return -1;
         }
@@ -989,7 +1005,7 @@ int on_request(struct poolhd *pool, struct eval *val, int et)
         error = http_get_addr(buff->data, n, &dst);
     }
     else if ((params.mode & MODE_SHADOWSOCKS) && *buff->data <= S_ATP_I6) {
-        int req_size = s5_get_addr(buff->data - 3, n + 3, &dst, SOCK_STREAM);
+        int req_size = s5_get_addr(buff->data - 3, n + 3, &dst, SOCK_STREAM, 0);
         if (req_size < 0) {
             return -1;
         }
@@ -1080,7 +1096,8 @@ int start_event_loop(int srvfd)
 {
     server_fd = srvfd;
     
-    struct poolhd *pool = init_pool(params.max_open * 2 + 1);
+    int extra = dns_configured() ? 64 : 0;
+    struct poolhd *pool = init_pool(params.max_open * 2 + 1 + extra);
     if (!pool) {
         close(srvfd);
         return -1;
@@ -1090,7 +1107,14 @@ int start_event_loop(int srvfd)
         close(srvfd);
         return -1;
     }
+    if (dns_init(pool) < 0) {
+        dns_cleanup(pool);
+        destroy_pool(pool);
+        close(srvfd);
+        return -1;
+    }
     loop_event(pool);
+    dns_cleanup(pool);
     
     LOG(LOG_S, "exit\n");
     destroy_pool(pool);
@@ -1123,6 +1147,40 @@ int listen_socket(const union sockaddr_u *srv)
         return -1;
     }
     return srvfd;
+}
+
+
+struct eval *create_internal_socks(struct poolhd *pool, uint16_t *port)
+{
+    union sockaddr_u addr;
+    struct eval *ev;
+    socklen_t len;
+
+    memset(&addr, 0, sizeof(addr));
+    addr.in.sin_family = AF_INET;
+    addr.in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.in.sin_port = 0;
+
+    int fd = listen_socket(&addr);
+    if (fd < 0) {
+        return 0;
+    }
+    ev = add_event(pool, &on_accept, fd, POLLIN);
+    if (!ev) {
+        close(fd);
+        return 0;
+    }
+    ev->internal = true;
+
+    len = sizeof(addr);
+    if (getsockname(fd, &addr.sa, &len) < 0) {
+        uniperror("getsockname");
+        del_event(pool, ev);
+        return 0;
+    }
+    *port = ntohs(addr.in.sin_port);
+    LOG(LOG_S, "internal socks listener on 127.0.0.1:%u\n", *port);
+    return ev;
 }
 
 

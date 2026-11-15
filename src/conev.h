@@ -81,6 +81,10 @@ struct eval {
     struct eval *pair;
     struct buffer *buff, *sq_buff;
     int flag;
+    bool internal;
+    bool no_desync;
+    bool ext_owned;
+    void *data;
     union sockaddr_u addr;
     char *host;
     int host_len;
