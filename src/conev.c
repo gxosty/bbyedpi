@@ -111,6 +111,10 @@ void del_event(struct poolhd *pool, struct eval *val)
         free(val->host);
         val->host = 0;
     }
+    if (val->cand) {
+        free(val->cand);
+        val->cand = 0;
+    }
     dns_on_event_deleted(val);
     if (!val->ext_owned) {
         close(val->fd);

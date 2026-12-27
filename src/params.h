@@ -78,6 +78,17 @@ union sockaddr_u {
     struct sockaddr_in6 in6;
 };
 
+/* All addresses a host name resolved to. Connections try them one by
+ * one until one of them works; idx tracks the candidate being tried
+ * while a connection is in progress. */
+#define ADDR_LIST_MAX 8
+
+struct addr_list {
+    int count;
+    int idx;
+    union sockaddr_u addrs[ADDR_LIST_MAX];
+};
+
 struct part {
     int m;
     int flag;

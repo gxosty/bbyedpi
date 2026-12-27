@@ -14,6 +14,7 @@
 #endif
 
 #include <string.h>
+#include <stdlib.h>
 #include <assert.h>
 
 #include "proxy.h"
@@ -594,6 +595,10 @@ static int recv_and_connect(struct poolhd *pool, struct eval *val, int t)
     if (val->buff->lock <= 0) {
         return -1;
     }
+    if (val->cand) {
+        return connect_hook_addrs(pool, val,
+            val->cand->addrs, val->cand->count, &on_connect);
+    }
     return connect_hook(pool, val, &val->addr, &on_connect);
 }
 
@@ -601,10 +606,36 @@ static int recv_and_connect(struct poolhd *pool, struct eval *val, int t)
 int connect_hook(struct poolhd *pool, struct eval *val, 
         const union sockaddr_u *dst, evcb_t next)
 {
+    return connect_hook_addrs(pool, val, dst, 1, next);
+}
+
+
+int connect_hook_addrs(struct poolhd *pool, struct eval *val, 
+        const union sockaddr_u *addrs, int count, evcb_t next)
+{
     static struct desync_params no_desync_dp = {
         .str = "dns-no-bypass"
     };
     struct desync_params *dp;
+    const union sockaddr_u *dst = &addrs[0];
+
+    if (count < 1) {
+        count = 1;
+    }
+    if (count > ADDR_LIST_MAX) {
+        count = ADDR_LIST_MAX;
+    }
+    if (count > 1 && !val->cand) {
+        struct addr_list *c = calloc(1, sizeof(*c));
+        if (c) {
+            c->count = count;
+            memcpy(c->addrs, addrs, sizeof(*addrs) * (size_t)count);
+            val->cand = c;
+        }
+        else {
+            LOG(LOG_E, "connect: address list alloc failed\n");
+        }
+    }
 
     if (val->no_desync) {
         val->dp = &no_desync_dp;
@@ -641,6 +672,12 @@ int connect_hook(struct poolhd *pool, struct eval *val,
         return -1;
     }
     if (dp->out_type) {
+        // the destination is passed through the chain, so iterating
+        // over resolved candidates here is not possible
+        if (val->cand) {
+            free(val->cand);
+            val->cand = 0;
+        }
         union sockaddr_u out_addr = dp->out_addr;
         
         if (!out_addr.in.sin_port) {
@@ -659,7 +696,19 @@ int connect_hook(struct poolhd *pool, struct eval *val,
         }
         return e;
     }
-    return create_conn(pool, val, dst, next);
+    for (int i = 0; i < count; i++) {
+        if (val->cand) {
+            val->cand->idx = i;
+        }
+        if (create_conn(pool, val, &addrs[i], next) == 0) {
+            return 0;
+        }
+        if (count > 1) {
+            LOG(LOG_S, "connect: candidate %d/%d failed (addr=%s)\n",
+                i + 1, count, straddr(addrs[i]).s);
+        }
+    }
+    return -1;
 }
 
 

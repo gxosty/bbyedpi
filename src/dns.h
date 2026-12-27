@@ -35,7 +35,12 @@ bool dns_handle_socks_query(struct poolhd *pool, struct eval *client_ev,
 void dns_on_event_deleted(struct eval *val);
 
 /* Resolve endpoint host names for the internal SOCKS5 listener without
- * blocking on DNS. */
-bool dns_internal_host(const char *host, size_t len, union sockaddr_u *out);
+ * blocking on DNS. Fills out with every resolved address; the caller
+ * tries them one by one until one connects. */
+bool dns_internal_host(const char *host, size_t len, struct addr_list *out);
+
+/* Remember that connecting to this endpoint address succeeded, so it
+ * is preferred on the next connect. */
+void dns_target_ok(const union sockaddr_u *addr);
 
 #endif

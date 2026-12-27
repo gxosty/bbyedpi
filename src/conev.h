@@ -86,6 +86,7 @@ struct eval {
     bool ext_owned;
     void *data;
     union sockaddr_u addr;
+    struct addr_list *cand; // resolved address candidates for retry
     char *host;
     int host_len;
     

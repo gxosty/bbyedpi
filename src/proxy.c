@@ -148,8 +148,22 @@ static inline int nb_socket(int domain, int type)
 }
 
 
-static int resolve(const char *chost, int len, 
-        union sockaddr_u *addr, int type) 
+static void addr_set(union sockaddr_u *addr, const struct sockaddr *src)
+{
+    memset(addr, 0, sizeof(*addr));
+    memcpy(addr, src, SA_SIZE(src));
+}
+
+
+static void list_set_port(struct addr_list *list, uint16_t port)
+{
+    for (int i = 0; i < list->count; i++) {
+        list->addrs[i].in.sin_port = port;
+    }
+}
+
+
+static int resolve(const char *chost, int len, struct addr_list *list, int type) 
 {
     struct addrinfo hints = {0}, *res = 0;
     
@@ -168,8 +182,21 @@ static int resolve(const char *chost, int len,
     if (getaddrinfo(host, 0, &hints, &res) || !res) {
         return -1;
     }
-    memcpy(addr, res->ai_addr, SA_SIZE(res->ai_addr));
+    list->count = 0;
+    for (struct addrinfo *a = res;
+            a && list->count < ADDR_LIST_MAX; a = a->ai_next) {
+        if (SA_SIZE(a->ai_addr) > sizeof(union sockaddr_u)) {
+            continue;
+        }
+        addr_set(&list->addrs[list->count], a->ai_addr);
+        list->count++;
+    }
     freeaddrinfo(res);
+    
+    if (!list->count) {
+        LOG(LOG_E, "resolve: no usable addresses for %s\n", host);
+        return -1;
+    }
     
     return 0;
 }
@@ -255,7 +282,7 @@ int resp_error(int fd, int e, int flag)
 
 
 static int s4_get_addr(const char *buff, 
-        size_t n, union sockaddr_u *dst)
+        size_t n, struct addr_list *list)
 {
     if (n < sizeof(struct s4_req) + 1) {
         return -1;
@@ -277,22 +304,24 @@ static int s4_get_addr(const char *buff,
         if (len < 3 || len > 255) {
             return -1;
         }
-        if (resolve(id_end + 1, len, dst, SOCK_STREAM)) {
+        if (resolve(id_end + 1, len, list, SOCK_STREAM)) {
             LOG(LOG_E, "not resolved: %.*s\n", len, id_end + 1);
             return -1;
         }
     }
     else {
-        dst->in.sin_family = AF_INET;
-        dst->in.sin_addr = r->i4;
+        memset(&list->addrs[0], 0, sizeof(union sockaddr_u));
+        list->addrs[0].in.sin_family = AF_INET;
+        list->addrs[0].in.sin_addr = r->i4;
+        list->count = 1;
     }
-    dst->in.sin_port = r->port;
+    list_set_port(list, r->port);
     return 0;
 }
 
 
 static int s5_get_addr(const char *buffer,
-        size_t n, union sockaddr_u *addr, int type, bool internal)
+        size_t n, struct addr_list *list, int type, bool internal)
 {
     if (n < S_SIZE_MIN) {
         LOG(LOG_E, "ss: request too small\n");
@@ -303,26 +332,28 @@ static int s5_get_addr(const char *buffer,
     size_t o = (r->atp == S_ATP_I4 ? S_SIZE_I4 : 
             (r->atp == S_ATP_ID ? r->dst.id.len + S_SIZE_ID : 
             (r->atp == S_ATP_I6 ? S_SIZE_I6 : 0)));
-    if (n < o)  {
+    if (!o || n < o)  {
         LOG(LOG_E, "ss: bad request\n");
         return -S_ER_GEN;
     }
     switch (r->atp) {
         case S_ATP_I4:
-            addr->in.sin_family = AF_INET;
-            addr->in.sin_addr = r->dst.i4.ip;
+            memset(&list->addrs[0], 0, sizeof(union sockaddr_u));
+            list->addrs[0].in.sin_family = AF_INET;
+            list->addrs[0].in.sin_addr = r->dst.i4.ip;
+            list->count = 1;
             break;
         
         case S_ATP_ID:
             if (internal && dns_internal_host(r->dst.id.domain,
-                    r->dst.id.len, addr)) {
+                    r->dst.id.len, list)) {
                 break;
             }
             if (!params.resolve) {
                 return -S_ER_ATP;
             }
             if (r->dst.id.len < 3 || 
-                    resolve(r->dst.id.domain, r->dst.id.len, addr, type)) {
+                    resolve(r->dst.id.domain, r->dst.id.len, list, type)) {
                 LOG(LOG_E, "not resolved: %.*s\n", r->dst.id.len, r->dst.id.domain);
                 return -S_ER_HOST;
             }
@@ -332,11 +363,15 @@ static int s5_get_addr(const char *buffer,
             if (!params.ipv6)
                 return -S_ER_ATP;
             else {
-                addr->in6.sin6_family = AF_INET6;
-                addr->in6.sin6_addr = r->dst.i6.ip;
+                memset(&list->addrs[0], 0, sizeof(union sockaddr_u));
+                list->addrs[0].in6.sin6_family = AF_INET6;
+                list->addrs[0].in6.sin6_addr = r->dst.i6.ip;
+                list->count = 1;
             }
     }
-    memcpy(&addr->in.sin_port, &buffer[o - 2], sizeof(uint16_t));
+    uint16_t port;
+    memcpy(&port, &buffer[o - 2], sizeof(uint16_t));
+    list_set_port(list, port);
     return o;
 }
 
@@ -410,7 +445,7 @@ static int connect_target(
 
 
 static int http_get_addr(
-        const char *buff, size_t n, union sockaddr_u *dst)
+        const char *buff, size_t n, struct addr_list *list)
 {
     char *host = 0;
     uint16_t port = 0;
@@ -422,17 +457,17 @@ static int http_get_addr(
     if (host_len < 3 || host_len > 255) {
         return -1;
     }
-    if (resolve(host, host_len, dst, SOCK_STREAM)) {
+    if (resolve(host, host_len, list, SOCK_STREAM)) {
         LOG(LOG_E, "not resolved: %.*s\n", host_len, host);
         return -1;
     }
-    dst->in.sin_port = htons(port);
+    list_set_port(list, htons(port));
     return 0;
 }
 
 
 static int tls_get_addr(
-        const char *buff, size_t n, union sockaddr_u *dst)
+        const char *buff, size_t n, struct addr_list *list)
 {
     char *host = 0;
     int host_len = parse_tls(buff, n, &host);
@@ -440,11 +475,11 @@ static int tls_get_addr(
     if (host_len < 3 || host_len > 255) {
         return -1;
     }
-    if (params.resolve && resolve(host, host_len, dst, SOCK_STREAM)) {
+    if (params.resolve && resolve(host, host_len, list, SOCK_STREAM)) {
         LOG(LOG_E, "not resolved: %.*s\n", host_len, host);
         return -1;
     }
-    dst->in.sin_port = htons(443);
+    list_set_port(list, htons(443));
     return 0;
 }
 
@@ -860,11 +895,13 @@ int on_udp_tunnel(struct poolhd *pool, struct eval *val, int et)
                 continue;
             }
             union sockaddr_u source = addr;
-            int offs = s5_get_addr(data, n, &addr, SOCK_DGRAM, val->internal);
+            struct addr_list al = { 0 };
+            int offs = s5_get_addr(data, n, &al, SOCK_DGRAM, val->internal);
             if (offs < 0) {
                 LOG(LOG_E, "udp parse error\n");
                 return -1;
             }
+            addr = al.addrs[0];
             if (dns_handle_socks_query(pool, val, &source, &addr,
                     data + offs, n - offs)) {
                 continue;
@@ -931,7 +968,7 @@ static int save_buffer(struct poolhd *pool,
 
 
 static int handle_s5(struct poolhd *pool, struct eval *val, 
-            struct buffer *buff, ssize_t n, union sockaddr_u *dst)
+            struct buffer *buff, ssize_t n, struct addr_list *dst)
 {
     if (val->flag != FLAG_S5) {
         if (auth_socks5(val->fd, buff->data, n)) {
@@ -950,14 +987,15 @@ static int handle_s5(struct poolhd *pool, struct eval *val,
         case S_CMD_CONN:
             s5e = s5_get_addr(buff->data, n, dst, SOCK_STREAM, val->internal);
             if (s5e >= 0) {
-                return connect_hook(pool, val, dst, &on_connect);
+                return connect_hook_addrs(pool, val, dst->addrs,
+                    dst->count, &on_connect);
             }
             break;
         case S_CMD_AUDP:
             if (params.udp) {
                 s5e = s5_get_addr(buff->data, n, dst, SOCK_DGRAM, val->internal);
                 if (s5e >= 0) {
-                    return udp_associate(pool, val, dst);
+                    return udp_associate(pool, val, &dst->addrs[0]);
                 }
                 break;
             }
@@ -974,7 +1012,7 @@ static int handle_s5(struct poolhd *pool, struct eval *val,
 
 int on_request(struct poolhd *pool, struct eval *val, int et)
 {
-    union sockaddr_u dst = { 0 };
+    struct addr_list dst = { 0 };
     struct buffer *buff = buff_ppop(pool, params.bfsize);
     if (!buff) {
         return -1;
@@ -1005,7 +1043,8 @@ int on_request(struct poolhd *pool, struct eval *val, int et)
         error = http_get_addr(buff->data, n, &dst);
     }
     else if ((params.mode & MODE_SHADOWSOCKS) && *buff->data <= S_ATP_I6) {
-        int req_size = s5_get_addr(buff->data - 3, n + 3, &dst, SOCK_STREAM, 0);
+        int req_size = s5_get_addr(buff->data - 3, n + 3, &dst,
+            SOCK_STREAM, 0);
         if (req_size < 0) {
             return -1;
         }
@@ -1031,7 +1070,8 @@ int on_request(struct poolhd *pool, struct eval *val, int et)
         return -1;
     }
     if (!error && !skip_conn) {
-        error = connect_hook(pool, val, &dst, &on_connect);
+        error = connect_hook_addrs(pool, val, dst.addrs, dst.count,
+            &on_connect);
     }
     if (error) {
         if (resp_error(val->fd, ENOENT, val->flag) < 0)
@@ -1046,6 +1086,8 @@ int on_connect(struct poolhd *pool, struct eval *val, int et)
 {
     int error = 0;
     socklen_t len = sizeof(error);
+    struct eval *client = val->pair;
+    
     if (et & POLLERR) {
         if (getsockopt(val->fd, SOL_SOCKET, 
                 SO_ERROR, (char *)&error, &len)) {
@@ -1054,6 +1096,32 @@ int on_connect(struct poolhd *pool, struct eval *val, int et)
         }
         LOG(LOG_E, "connect: %s (addr=%s)\n", strerr(error).s, straddr(val->addr).s);
         if (!error) error = ECONNREFUSED;
+        
+        if (client && client->cand
+                && client->cand->idx + 1 < client->cand->count) {
+            evcb_t cb = val->cb;
+            
+            LOG(LOG_S, "connect: trying next address (%d of %d)\n",
+                client->cand->idx + 2, client->cand->count);
+            
+            val->pair = 0;
+            del_event(pool, val);
+            
+            while (client->cand->idx + 1 < client->cand->count) {
+                client->cand->idx++;
+                union sockaddr_u *addr = &client->cand->addrs[client->cand->idx];
+                if (create_conn(pool, client, addr, cb) == 0) {
+                    return 0;
+                }
+                LOG(LOG_E, "connect: %s (addr=%s)\n",
+                    strerr(get_e()).s, straddr(*addr).s);
+            }
+            if (resp_error(client->fd, error, client->flag) < 0) {
+                uniperror("send");
+                return -1;
+            }
+            return -1;
+        }
         
         switch (error) {
         case ECONNRESET:
@@ -1066,6 +1134,13 @@ int on_connect(struct poolhd *pool, struct eval *val, int et)
         }
     }
     else {
+        if (client && client->cand) {
+            if (client->internal) {
+                dns_target_ok(&val->addr);
+            }
+            free(client->cand);
+            client->cand = 0;
+        }
         if (mod_etype(pool, val, POLLIN) ||
                 mod_etype(pool, val->pair, POLLIN)) {
             uniperror("mod_etype");

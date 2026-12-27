@@ -58,6 +58,7 @@ struct dns_endpoint {
     bool pinned;
     union sockaddr_u pin;
     union sockaddr_u target;
+    struct addr_list cands;
     bool insecure;
     char url[800];
     char host_header[320];
@@ -534,11 +535,17 @@ static bool is_dns_response(const unsigned char *b, size_t n)
 
 static int resolve_target(void)
 {
+    struct addr_list *list = &endpoint.cands;
+
+    list->count = 0;
+    list->idx = 0;
+
     if (endpoint.pinned) {
-        endpoint.target = endpoint.pin;
+        list->addrs[0] = endpoint.pin;
+        list->count = 1;
     }
     else if (!is_ip_literal(endpoint.host, strlen(endpoint.host),
-                &endpoint.target)) {
+                &list->addrs[0])) {
         struct addrinfo hints = { 0 }, *res = 0;
         char port[8];
         int rc;
@@ -554,20 +561,40 @@ static int resolve_target(void)
                 endpoint.host, gai_strerror(rc));
             return -1;
         }
-        memcpy(&endpoint.target, res->ai_addr, SA_SIZE(res->ai_addr));
+        for (struct addrinfo *a = res;
+                a && list->count < ADDR_LIST_MAX; a = a->ai_next) {
+            if (SA_SIZE(a->ai_addr) > sizeof(union sockaddr_u)) {
+                continue;
+            }
+            memset(&list->addrs[list->count], 0, sizeof(union sockaddr_u));
+            memcpy(&list->addrs[list->count], a->ai_addr,
+                SA_SIZE(a->ai_addr));
+            list->count++;
+        }
         freeaddrinfo(res);
-    }
-
-    if (endpoint.target.sa.sa_family == AF_INET) {
-        endpoint.target.in.sin_port = htons(endpoint.port);
-    }
-    else if (endpoint.target.sa.sa_family == AF_INET6) {
-        endpoint.target.in6.sin6_port = htons(endpoint.port);
+        if (!list->count) {
+            LOG(LOG_E, "dns: no usable addresses for %s\n",
+                endpoint.host);
+            return -1;
+        }
     }
     else {
-        LOG(LOG_E, "dns: no usable address for upstream\n");
-        return -1;
+        list->count = 1;
     }
+
+    for (int i = 0; i < list->count; i++) {
+        if (list->addrs[i].sa.sa_family == AF_INET) {
+            list->addrs[i].in.sin_port = htons(endpoint.port);
+        }
+        else if (list->addrs[i].sa.sa_family == AF_INET6) {
+            list->addrs[i].in6.sin6_port = htons(endpoint.port);
+        }
+        else {
+            LOG(LOG_E, "dns: no usable address for upstream\n");
+            return -1;
+        }
+    }
+    endpoint.target = list->addrs[0];
     return 0;
 }
 
@@ -584,7 +611,7 @@ static bool field_eq_ci(const char *host, size_t len, const char *name)
     return true;
 }
 
-bool dns_internal_host(const char *host, size_t len, union sockaddr_u *out)
+bool dns_internal_host(const char *host, size_t len, struct addr_list *out)
 {
     if (!configured || endpoint.type == DNS_UP_PLAIN || !out) {
         return false;
@@ -597,8 +624,40 @@ bool dns_internal_host(const char *host, size_t len, union sockaddr_u *out)
             && !(endpoint.fronted && field_eq_ci(host, len, endpoint.front))) {
         return false;
     }
-    *out = endpoint.target;
+    *out = endpoint.cands;
+    out->idx = 0;
     return true;
+}
+
+
+static bool addr_eq(const union sockaddr_u *a, const union sockaddr_u *b)
+{
+    if (a->sa.sa_family != b->sa.sa_family) {
+        return false;
+    }
+    if (a->sa.sa_family == AF_INET) {
+        return a->in.sin_addr.s_addr == b->in.sin_addr.s_addr;
+    }
+    return memcmp(&a->in6.sin6_addr, &b->in6.sin6_addr,
+            sizeof(a->in6.sin6_addr)) == 0;
+}
+
+
+/* The internal SOCKS5 listener exists only for the DNS upstream, so a
+ * successful connect there means this endpoint address works. Match it
+ * by address (list copies held by in-flight connections may be stale)
+ * and move it to the front so that later connects try it first. */
+void dns_target_ok(const union sockaddr_u *addr)
+{
+    for (int i = 1; i < endpoint.cands.count; i++) {
+        if (addr_eq(&endpoint.cands.addrs[i], addr)) {
+            union sockaddr_u tmp = endpoint.cands.addrs[0];
+            endpoint.cands.addrs[0] = endpoint.cands.addrs[i];
+            endpoint.cands.addrs[i] = tmp;
+            endpoint.target = endpoint.cands.addrs[0];
+            return;
+        }
+    }
 }
 
 static void free_query(struct dns_query *q)
