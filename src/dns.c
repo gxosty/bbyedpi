@@ -64,6 +64,8 @@ struct dns_endpoint {
     char host_header[320];
 };
 
+struct dns_resolve;
+
 struct dns_query {
     struct dns_query *next;
     uint16_t upstream_id;
@@ -74,6 +76,7 @@ struct dns_query {
     union sockaddr_u dst;
     int ifindex;
     struct eval *client_ev;
+    struct dns_resolve *res;
     unsigned char *msg;
     size_t msg_len;
     size_t sent;
@@ -118,6 +121,9 @@ static uint16_t id_seq;
 
 static struct dns_query *queries;
 static struct dns_curl_sock *socks;
+
+static void resolve_query_done(struct dns_query *q,
+        const unsigned char *data, size_t n);
 
 static int plain_fd = -1;
 static struct eval *plain_ev;
@@ -1221,8 +1227,13 @@ static int dot_parse_input(void)
         msg = dot.in + 2;
         q = find_query(read_be16(msg));
         if (q && q->transport == DNS_UP_DOT) {
-            deliver_response(q, msg, len);
-            free_query(q);
+            if (q->res) {
+                resolve_query_done(q, msg, len);
+            }
+            else {
+                deliver_response(q, msg, len);
+                free_query(q);
+            }
         }
         memmove(dot.in, dot.in + 2 + len, dot.in_len - 2 - len);
         dot.in_len -= 2 + len;
@@ -1263,6 +1274,313 @@ static int dot_io(struct poolhd *pool)
     }
     return 0;
 }
+
+/* Resolution of proxy destination host names via the configured
+ * DoH/DoT upstream: A and AAAA queries are submitted, the collected
+ * answers are stamped with the destination port and fed into the
+ * connect machinery of the waiting eval once every query has
+ * completed. */
+
+struct dns_resolve {
+    struct dns_resolve *next;
+    struct eval *ev;
+    char host[DNS_MAX_FIELD];
+    uint16_t port;
+    struct addr_list addrs;
+    int pending;
+};
+
+static struct dns_resolve *resolves;
+
+
+static void resolve_cancel(struct dns_resolve *r)
+{
+    struct dns_resolve **link = &resolves;
+
+    while (*link && *link != r) {
+        link = &(*link)->next;
+    }
+    if (*link == r) {
+        *link = r->next;
+    }
+    for (struct dns_query *q = queries; q; ) {
+        struct dns_query *next = q->next;
+        if (q->res == r) {
+            free_query(q);
+        }
+        q = next;
+    }
+    free(r);
+}
+
+
+static void resolve_feed(struct dns_resolve *r,
+        const unsigned char *data, size_t n)
+{
+    uint16_t ancount, i;
+    size_t pos = 12;
+    bool bad = false;
+    bool comp = false;
+
+    if (n < 12) {
+        return;
+    }
+    ancount = read_be16(data + 6);
+    while (pos < n && data[pos]) {          /* skip the question name */
+        if (data[pos] & 0xC0) {
+            pos += 2;
+            comp = true;
+            break;
+        }
+        if (pos + 1 + data[pos] > n) {
+            bad = true;
+            break;
+        }
+        pos += 1 + data[pos];
+    }
+    if (bad) {
+        return;
+    }
+    if (!comp && pos < n && !data[pos]) {
+        pos++;
+    }
+    pos += 4;                               /* qtype + qclass */
+    if (pos > n) {
+        return;
+    }
+    for (i = 0; i < ancount; i++) {
+        uint16_t type, cls, rdlen;
+        union sockaddr_u *a;
+
+        if (pos >= n) {
+            break;
+        }
+        if (data[pos] & 0xC0) {             /* compression pointer */
+            pos += 2;
+        }
+        else {
+            while (pos < n && data[pos]) {
+                if (data[pos] & 0xC0) {
+                    pos += 2;
+                    break;
+                }
+                if (pos + 1 + data[pos] > n) {
+                    bad = true;
+                    break;
+                }
+                pos += 1 + data[pos];
+            }
+            if (bad || pos >= n) {
+                break;
+            }
+            if (!data[pos]) {
+                pos++;
+            }
+        }
+        if (pos + 10 > n) {
+            break;
+        }
+        type = read_be16(data + pos);
+        cls = read_be16(data + pos + 2);
+        rdlen = read_be16(data + pos + 8);
+        pos += 10;
+        if (pos + rdlen > n) {
+            break;
+        }
+        if (cls == 1 && r->addrs.count < ADDR_LIST_MAX) {
+            if (type == 1 && rdlen == 4) {
+                a = &r->addrs.addrs[r->addrs.count];
+                memset(a, 0, sizeof(*a));
+                a->in.sin_family = AF_INET;
+                memcpy(&a->in.sin_addr, data + pos, 4);
+                a->in.sin_port = htons(r->port);
+                r->addrs.count++;
+            }
+            else if (type == 28 && rdlen == 16) {
+                a = &r->addrs.addrs[r->addrs.count];
+                memset(a, 0, sizeof(*a));
+                a->in6.sin6_family = AF_INET6;
+                memcpy(&a->in6.sin6_addr, data + pos, 16);
+                a->in6.sin6_port = htons(r->port);
+                r->addrs.count++;
+            }
+        }
+        pos += rdlen;
+    }
+}
+
+
+static void resolve_finish(struct dns_resolve *r)
+{
+    struct dns_resolve **link = &resolves;
+    struct eval *ev = r->ev;
+    bool ok = false;
+
+    while (*link && *link != r) {
+        link = &(*link)->next;
+    }
+    if (*link == r) {
+        *link = r->next;
+    }
+    if (r->addrs.count) {
+        LOG(LOG_S, "dns: resolve: %s -> %d address(es)\n",
+            r->host, r->addrs.count);
+        ok = ev && ev->fd >= 0 && connect_hook_addrs(dns_pool, ev,
+                r->addrs.addrs, r->addrs.count, &on_connect) == 0;
+    }
+    else {
+        LOG(LOG_E, "dns: resolve: no addresses for %s\n", r->host);
+    }
+
+    /* Stragglers of the other address family may still complete; mark
+     * them so their results are dropped instead of fed into the freed
+     * session. */
+    for (struct dns_query *q = queries; q; q = q->next) {
+        if (q->res == r) {
+            q->res = 0;
+        }
+    }
+    if (!ok && ev && ev->fd >= 0) {
+        resp_error(ev->fd, EHOSTUNREACH, ev->flag);
+        del_event(dns_pool, ev);
+    }
+    free(r);
+}
+
+
+static void resolve_query_done(struct dns_query *q,
+        const unsigned char *data, size_t n)
+{
+    struct dns_resolve *r = q->res;
+
+    if (r) {
+        if (data && n >= 12) {
+            resolve_feed(r, data, n);
+        }
+        if (--r->pending <= 0) {
+            resolve_finish(r);
+        }
+    }
+    free_query(q);
+}
+
+
+static int resolve_submit(struct poolhd *pool, struct dns_resolve *r,
+        uint16_t qtype)
+{
+    unsigned char msg[12 + 2 * DNS_MAX_FIELD];
+    const char *h = r->host;
+    size_t p = 12;
+    struct dns_query *q;
+
+    memset(msg, 0, 12);
+    write_be16(msg + 2, 0x0100);            /* standard query, recursion */
+    write_be16(msg + 4, 1);                 /* qdcount */
+    while (*h) {
+        const char *dot = strchr(h, '.');
+        size_t ll = dot ? (size_t )(dot - h) : strlen(h);
+
+        if (ll == 0 || ll > 63 || p + 1 + ll > sizeof(msg)) {
+            return -1;
+        }
+        msg[p++] = (unsigned char )ll;
+        memcpy(msg + p, h, ll);
+        p += ll;
+        h = dot ? dot + 1 : h + ll;
+    }
+    if (p + 5 > sizeof(msg)) {
+        return -1;
+    }
+    msg[p++] = 0;
+    write_be16(msg + p, qtype);
+    write_be16(msg + p + 2, 1);             /* qclass: IN */
+    p += 4;
+
+    q = calloc(1, sizeof(*q));
+    if (!q) {
+        return -1;
+    }
+    q->msg = malloc(p);
+    if (!q->msg) {
+        free(q);
+        return -1;
+    }
+    memcpy(q->msg, msg, p);
+    q->msg_len = p;
+    q->upstream_id = alloc_id();
+    write_be16(q->msg, q->upstream_id);
+    q->transport = endpoint.type;
+    q->res = r;
+    q->deadline = dns_time_ms() + DNS_TIMEOUT_MS;
+    q->next = queries;
+    queries = q;
+
+    switch (endpoint.type) {
+    case DNS_UP_DOH:
+        if (doh_start(pool, q) < 0) {
+            free_query(q);
+            return -1;
+        }
+        break;
+    case DNS_UP_DOT:
+        dot.wanted = true;
+        if (dot.connected) {
+            if (dot_send_pending() < 0) {
+                dot_fail(pool);
+            }
+            dot_update_events(pool);
+        }
+        else if (!dot.connecting) {
+            dot_connect(pool);
+        }
+        break;
+    default:
+        free_query(q);
+        return -1;
+    }
+    dns_reschedule(pool);
+    return 0;
+}
+
+
+bool dns_resolve_async(struct poolhd *pool, struct eval *ev,
+        const char *host, size_t len, uint16_t port)
+{
+    struct dns_resolve *r;
+
+    if (!configured || !pool || endpoint.type == DNS_UP_PLAIN || !ev
+            || ev->fd < 0 || len == 0 || len >= DNS_MAX_FIELD
+            || !valid_domain(host, len)
+            || is_ip_literal(host, len, NULL)) {
+        return false;
+    }
+    r = calloc(1, sizeof(*r));
+    if (!r) {
+        return false;
+    }
+    r->ev = ev;
+    r->port = port;
+    r->pending = params.ipv6 ? 2 : 1;
+    memcpy(r->host, host, len);
+    r->host[len] = 0;
+    r->next = resolves;
+    resolves = r;
+
+    LOG(LOG_S, "dns: resolve: %s\n", r->host);
+    if (resolve_submit(pool, r, 1) < 0
+            || (params.ipv6 && resolve_submit(pool, r, 28) < 0)) {
+        resolve_cancel(r);
+        return false;
+    }
+    ev->cb = &on_ignore;
+    if (mod_etype(pool, ev, POLLRDHUP) < 0) {
+        uniperror("mod_etype");
+        resolve_cancel(r);
+        return false;
+    }
+    return true;
+}
+
 
 static void dns_process_messages(struct poolhd *pool)
 {
@@ -1321,13 +1639,20 @@ static void dns_process_messages(struct poolhd *pool)
         curl_easy_cleanup(easy);
         if (q) {
             q->easy = 0;
-            if (rc == CURLE_OK) {
-                deliver_response(q, q->resp, q->resp_len);
+            if (q->res) {
+                resolve_query_done(q, rc == CURLE_OK ? q->resp : 0,
+                    rc == CURLE_OK ? q->resp_len : 0);
             }
             else {
-                LOG(LOG_S, "dns: doh transfer: %s\n", curl_easy_strerror(rc));
+                if (rc == CURLE_OK) {
+                    deliver_response(q, q->resp, q->resp_len);
+                }
+                else {
+                    LOG(LOG_S, "dns: doh transfer: %s\n",
+                        curl_easy_strerror(rc));
+                }
+                free_query(q);
             }
-            free_query(q);
         }
     }
 }
@@ -1341,7 +1666,12 @@ static void dns_expire(struct poolhd *pool)
         struct dns_query *next = q->next;
         if (q->deadline <= now) {
             LOG(LOG_S, "dns: query timeout\n");
-            free_query(q);
+            if (q->res) {
+                resolve_query_done(q, 0, 0);
+            }
+            else {
+                free_query(q);
+            }
         }
         q = next;
     }
@@ -1591,6 +1921,23 @@ void dns_on_event_deleted(struct eval *val)
         if (q->client_ev == val) {
             q->client_ev = 0;
         }
+    }
+    for (struct dns_resolve **link = &resolves; *link; ) {
+        struct dns_resolve *r = *link;
+
+        if (r->ev != val) {
+            link = &r->next;
+            continue;
+        }
+        *link = r->next;
+        for (struct dns_query *q = queries; q; ) {
+            struct dns_query *next = q->next;
+            if (q->res == r) {
+                free_query(q);
+            }
+            q = next;
+        }
+        free(r);
     }
 }
 
@@ -1873,12 +2220,17 @@ int dns_init(struct poolhd *pool)
 void dns_cleanup(struct poolhd *pool)
 {
     struct dns_query *q;
+    struct dns_resolve *r;
 
     if (!dns_pool) {
         return;
     }
     shutting_down = true;
 
+    while ((r = resolves)) {
+        resolves = r->next;
+        free(r);
+    }
     while ((q = queries)) {
         free_query(q);
     }

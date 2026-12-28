@@ -357,6 +357,12 @@ port 53 before ordinary UDP forwarding and returns the response with the expecte
 SOCKS UDP source address (or the original destination address in transparent mode).
 TCP DNS is left untouched.
 
+With a DoH or DoT endpoint configured, host names in SOCKS5 CONNECT requests from
+clients are resolved through it as well: A and AAAA queries are submitted
+asynchronously and the connection then tries every resolved address in turn.
+When the built-in resolver does not apply (plain endpoint, invalid name, literal
+IP address or a submit failure), the proxy falls back to the system resolver.
+
 Examples:
 ```
 --dns 1.1.1.1

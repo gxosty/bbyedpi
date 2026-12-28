@@ -985,6 +985,23 @@ static int handle_s5(struct poolhd *pool, struct eval *val,
     int s5e = 0;
     switch (r->cmd) {
         case S_CMD_CONN:
+            // Host names of external clients go through the built-in
+            // DoH/DoT resolver when configured; the eval waits until
+            // the answers arrive, then the connect machinery tries
+            // every resolved address. On any refusal, fall back to
+            // getaddrinfo.
+            if (params.resolve && !val->internal && r->atp == S_ATP_ID) {
+                size_t o = (size_t )r->dst.id.len + S_SIZE_ID;
+                if (r->dst.id.len >= 3 && n >= (ssize_t )o) {
+                    const unsigned char *pt =
+                        (const unsigned char *) buff->data + o - 2;
+                    uint16_t port = (uint16_t )((pt[0] << 8) | pt[1]);
+                    if (dns_resolve_async(pool, val, r->dst.id.domain,
+                            r->dst.id.len, port)) {
+                        return 0;
+                    }
+                }
+            }
             s5e = s5_get_addr(buff->data, n, dst, SOCK_STREAM, val->internal);
             if (s5e >= 0) {
                 return connect_hook_addrs(pool, val, dst->addrs,

@@ -43,4 +43,15 @@ bool dns_internal_host(const char *host, size_t len, struct addr_list *out);
  * is preferred on the next connect. */
 void dns_target_ok(const union sockaddr_u *addr);
 
+/* Resolve a proxy destination host name via the configured DoH/DoT
+ * upstream: A and AAAA queries are submitted, and once they complete
+ * the collected addresses (stamped with port) are fed into the connect
+ * machinery of ev, which is left waiting in on_ignore state. Returns
+ * true when the resolution was submitted; false when the built-in
+ * resolver does not apply (unconfigured, plain upstream, invalid or
+ * literal name, submit failure), in which case the caller should fall
+ * back to getaddrinfo. */
+bool dns_resolve_async(struct poolhd *pool, struct eval *ev,
+        const char *host, size_t len, uint16_t port);
+
 #endif
